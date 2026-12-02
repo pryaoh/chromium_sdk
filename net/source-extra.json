@@ -122,6 +122,10 @@
     "ui/webui/webui_features.gni",
     "url"
   ],
+  "linux_paths": [
+    "components/dbus",
+    "dbus"
+  ],
   "repositories": [
     {
       "name": "icu",

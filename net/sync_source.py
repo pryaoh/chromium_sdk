@@ -12,9 +12,28 @@ sys.path.insert(0, str(ROOT / "base/scripts"))
 from sync_source import synchronize, validate_lock
 
 
-def combined_lock():
+def combined_lock(host=None):
     lock = json.loads((ROOT / "source.lock.json").read_text())
     extra = json.loads((ROOT / "net/source-extra.json").read_text())
+    if host == "Linux":
+        from build_posix_sdk import source_lock
+
+        linux_base = source_lock("Linux")
+        by_name = {repo["name"]: repo for repo in extra["repositories"]}
+        common = {repo["name"] for repo in lock["repositories"]}
+        for repo in linux_base["repositories"]:
+            if repo["name"] in common:
+                continue
+            shared = by_name.get(repo["name"])
+            if shared is None:
+                extra["repositories"].append(repo)
+            else:
+                if any(repo[key] != shared[key] for key in ("url", "destination", "revision")):
+                    raise ValueError(f"Incompatible Linux dependency: {repo['name']}")
+                shared["paths"] = sorted(set(shared["paths"] + repo["paths"]))
+        extra["paths"].extend(extra["linux_paths"])
+    elif host is not None and host != "Windows":
+        raise ValueError(f"Unsupported net source platform: {host}")
     chromium = lock["repositories"][0]
     if extra["revision"] != chromium["revision"]:
         raise ValueError("Update the net source selections for the pinned base revision")
