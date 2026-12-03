@@ -1,6 +1,7 @@
 """Configure and build Chromium net and base in the same Windows x64 GN output."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
@@ -18,19 +19,32 @@ from sync_source import INVENTORY
 def generated_headers(plan, report):
     ninja = ([report["ninja"]] if report.get("ninja") else
              [sys.executable, str(Path(report["depot_tools"]) / "ninja.py")])
-    targets = subprocess.check_output([*ninja, "-C", plan["output"], "-t", "targets", "all"],
-                                      cwd=plan["source"], text=True,
-                                      env=chromium_base.build_environment(report))
-    return [name for line in targets.splitlines()
-            if (name := line.rpartition(": ")[0]).startswith("gen/") and is_header(name)]
+    env = chromium_base.build_environment(report)
+
+    def query(*args):
+        return subprocess.check_output([*ninja, "-C", plan["output"], "-t", *args],
+                                       cwd=plan["source"], text=True, env=env)
+
+    headers = [name for line in query("targets", "all").splitlines()
+               if (name := line.rpartition(": ")[0]).startswith("gen/") and is_header(name)]
+    # Some headers come from in-tree tools (protoc for Perfetto, net's transport
+    # security state generator) whose C++ sources include other generated
+    # headers. Group headers by how many compiles their generators need, so each
+    # tier is generated before tools that may consume it are compiled.
+    with ThreadPoolExecutor(8) as pool:
+        compiles = list(pool.map(lambda name: query("commands", name).count("/Fo"), headers))
+    tiers = {}
+    for name, count in zip(headers, compiles):
+        tiers.setdefault(count, []).append(name)
+    return [tiers[count] for count in sorted(tiers)]
 
 
 def build_net(plan, report, jobs):
     # This revision consumes generated Rust bridge and Perfetto headers without
     # a complete set of ordering edges. Generate them first, in bounded batches.
-    headers = generated_headers(plan, report)
-    for start in range(0, len(headers), 100):
-        chromium_base.build(plan, report, target=headers[start:start + 100], jobs=jobs)
+    for headers in generated_headers(plan, report):
+        for start in range(0, len(headers), 100):
+            chromium_base.build(plan, report, target=headers[start:start + 100], jobs=jobs)
     chromium_base.build(plan, report, target="net", jobs=jobs)
 
 
