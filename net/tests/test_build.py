@@ -28,3 +28,17 @@ class NetBuildTests(TestCase):
         with patch("builtins.print") as output:
             self.assertEqual(build.main(["plan"]), 0)
         self.assertEqual(json.loads(output.call_args.args[0]), dict(target="//net:net", **plan))
+
+    def test_generated_headers_are_built_before_net(self):
+        plan = dict(source="src", output="src/out/sh")
+        report = dict(ninja="ninja.exe")
+        targets = "".join(f"gen/perfetto/h{i}.h: phony\n" for i in range(150))
+        targets += "gen/net/data.cc: phony\nobj/net/a.obj: cxx\nnet: phony\n"
+        with patch.object(build.subprocess, "check_output", return_value=targets) as listing,              patch.object(build.chromium_base, "build") as run:
+            build.build_net(plan, report, 4)
+        self.assertEqual(listing.call_args.args[0][:4], ["ninja.exe", "-C", "src/out/sh", "-t"])
+        batches = [c.kwargs["target"] for c in run.call_args_list]
+        self.assertEqual([len(b) for b in batches[:-1]], [100, 50])
+        self.assertEqual(batches[-1], "net")
+        self.assertTrue(all(name.endswith(".h") for b in batches[:-1] for name in b))
+        self.assertTrue(all(c.kwargs["jobs"] == 4 for c in run.call_args_list))

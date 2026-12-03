@@ -10,8 +10,28 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "base/scripts"))
 import chromium_base
+from base.scripts.export_sdk import is_header
 from net.sync_source import combined_lock
 from sync_source import INVENTORY
+
+
+def generated_headers(plan, report):
+    ninja = ([report["ninja"]] if report.get("ninja") else
+             [sys.executable, str(Path(report["depot_tools"]) / "ninja.py")])
+    targets = subprocess.check_output([*ninja, "-C", plan["output"], "-t", "targets", "all"],
+                                      cwd=plan["source"], text=True,
+                                      env=chromium_base.build_environment(report))
+    return [name for line in targets.splitlines()
+            if (name := line.rpartition(": ")[0]).startswith("gen/") and is_header(name)]
+
+
+def build_net(plan, report, jobs):
+    # This revision consumes generated Rust bridge and Perfetto headers without
+    # a complete set of ordering edges. Generate them first, in bounded batches.
+    headers = generated_headers(plan, report)
+    for start in range(0, len(headers), 100):
+        chromium_base.build(plan, report, target=headers[start:start + 100], jobs=jobs)
+    chromium_base.build(plan, report, target="net", jobs=jobs)
 
 
 def main(argv=None):
@@ -43,7 +63,7 @@ def main(argv=None):
         if args.command == "configure":
             chromium_base.configure(plan, report)
         else:
-            chromium_base.build(plan, report, target="net", jobs=args.jobs)
+            build_net(plan, report, args.jobs)
         return 0
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)

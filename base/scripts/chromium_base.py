@@ -372,7 +372,7 @@ def build(plan, report, target="base", jobs=None):
                [sys.executable, str(Path(report["depot_tools"]) / "autoninja.py")])
     if jobs is not None:
         command += ["-j", str(jobs)]
-    command += ["-C", plan["output"], target]
+    command += ["-C", plan["output"], *([target] if isinstance(target, str) else target)]
     write_manifest(plan, report, "building")
     try:
         result = run_command(command, cwd=plan["source"], env=build_environment(report))
