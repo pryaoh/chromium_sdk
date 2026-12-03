@@ -43,15 +43,17 @@ def prepare_source(source, cache, lock, overlay, reuse):
             raise ValueError(f"Snapshot has an outdated GN overlay: {path.relative_to(overlay)}")
     # The pinned updaters install LLVM and Rust inside the tree after sync.
     # Verify the archived inputs independently of those tool installations.
+    root = source.resolve()
     for name, digest in files.items():
         path = source / safe_path(name)
-        if not path.resolve().is_relative_to(source) or not path.is_file() or sha256(path) != digest:
+        if not path.resolve().is_relative_to(root) or not path.is_file() or sha256(path) != digest:
             raise ValueError(f"Pinned Linux net source changed: {name}")
 
 
 def configure_and_build(source, gn, jobs):
     build = source / "out/net-shared"
-    if build.resolve() != build:
+    # Compare canonical paths so Windows 8.3 short names do not look like links.
+    if build.resolve() != source.resolve() / "out/net-shared":
         raise ValueError(f"Build directory resolves to a different path: {build}")
     if build.exists() and any(build.iterdir()):
         args = build / "args.gn"

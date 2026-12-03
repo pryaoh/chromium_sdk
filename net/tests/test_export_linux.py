@@ -18,7 +18,7 @@ class LinuxNetExportTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.source = self.root / "src"
         self.build = self.source / "out/component"
         (self.build / "gen/net").mkdir(parents=True)
