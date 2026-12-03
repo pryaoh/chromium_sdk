@@ -1,5 +1,6 @@
 """Build the pinned Chromium base on a native Linux x64 or macOS arm64 host."""
 import argparse
+from functools import partial
 import json
 import platform
 import re
@@ -51,20 +52,23 @@ def source_lock(host):
     return lock
 
 
-def install_tools(host):
-    deps = (SOURCE / "DEPS").read_text()
+def install_tools(host, *, work=None, source=None):
+    work = WORK if work is None else work
+    run_installer = run if source is None else partial(run, cwd=source)
+    source = SOURCE if source is None else source
+    deps = (source / "DEPS").read_text()
     package = "linux-amd64" if host == "Linux" else "mac-arm64"
     revision = re.search(r"'gn_version': '([^']+)'", deps)[1]
-    run("curl", "--fail", "--location", "--retry", "3", "--output", WORK / "gn.zip",
-        f"https://chrome-infra-packages.appspot.com/dl/gn/gn/{package}/+/{revision}")
-    with zipfile.ZipFile(WORK / "gn.zip") as archive:
-        archive.extract("gn", WORK)
-    (WORK / "gn").chmod(0o755)
-    run(sys.executable, "tools/clang/scripts/update.py")
+    run_installer("curl", "--fail", "--location", "--retry", "3", "--output", work / "gn.zip",
+                  f"https://chrome-infra-packages.appspot.com/dl/gn/gn/{package}/+/{revision}")
+    with zipfile.ZipFile(work / "gn.zip") as archive:
+        archive.extract("gn", work)
+    (work / "gn").chmod(0o755)
+    run_installer(sys.executable, "tools/clang/scripts/update.py")
     if host == "Darwin":
         # Apple's linker driver uses llvm-otool from Chromium's objdump package.
-        run(sys.executable, "tools/clang/scripts/update.py", "--package", "objdump")
-    run(sys.executable, "tools/rust/update_rust.py")
+        run_installer(sys.executable, "tools/clang/scripts/update.py", "--package", "objdump")
+    run_installer(sys.executable, "tools/rust/update_rust.py")
 
 
 def configure(host, linkage, build):
@@ -100,10 +104,11 @@ def configure(host, linkage, build):
     return json.loads((build / "project.json").read_text())["targets"][label]
 
 
-def package_headers(sdk, linkage, build):
-    inventory = json.loads((SOURCE / INVENTORY).read_text())
+def package_headers(sdk, linkage, build, *, source=SOURCE):
+    llvm = source / "third_party/llvm-build/Release+Asserts/bin"
+    inventory = json.loads((source / INVENTORY).read_text())
     for name in inventory["files"]:
-        path = SOURCE / name
+        path = source / name
         if is_header(name):
             dest = sdk / "include/source" / name
         elif path.name.upper().startswith(("LICENSE", "COPYING", "NOTICE", "AUTHORS", "README.CHROMIUM")):
@@ -124,11 +129,11 @@ def package_headers(sdk, linkage, build):
         "architecture": platform.machine(),
         "linkage": linkage,
         "configuration": "release",
-        "compiler": output(LLVM / "clang++", "--version").splitlines()[0],
+        "compiler": output(llvm / "clang++", "--version", cwd=source).splitlines()[0],
         "gn_args": (build / "args.gn").read_text(),
     }
     (sdk / "sdk-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    for root in (LLVM.parent, SOURCE / "third_party/rust-toolchain"):
+    for root in (llvm.parent, source / "third_party/rust-toolchain"):
         for path in root.rglob("*"):
             if path.is_file() and path.name.upper().startswith(("LICENSE", "COPYING", "NOTICE")):
                 dest = sdk / "licenses" / root.name / path.relative_to(root)
@@ -159,7 +164,7 @@ def mac_archive_input(path, scratch, index):
     raise ValueError(f"Unsupported macOS static link input: {path} (header: {header.hex()})")
 
 
-def merge_library(inputs, lib, name="libchromium_base.a"):
+def merge_library(inputs, lib, name="libchromium_base.a", *, llvm=LLVM):
     with tempfile.TemporaryDirectory(dir=lib) as temporary:
         mri = [f"create {name}"]
         for index, path in enumerate(inputs):
@@ -168,7 +173,7 @@ def merge_library(inputs, lib, name="libchromium_base.a"):
             else:
                 command, source = ("addmod" if path.suffix == ".o" else "addlib"), path
             mri.append(f'{command} "{source}"')
-        result = subprocess.run([LLVM / "llvm-ar", "-M"], cwd=lib,
+        result = subprocess.run([llvm / "llvm-ar", "-M"], cwd=lib,
                                 input="\n".join([*mri, "save", "end", ""]),
                                 text=True, stderr=subprocess.PIPE)
         if result.returncode:
@@ -193,16 +198,43 @@ def copy_component_libraries(build, lib, suffix):
     return names
 
 
-def package_library(target, sdk, linkage, build):
-    # Use the actual executable link inputs, including Rust archives and source_sets.
-    entries = json.loads(output("ninja", "-t", "compdb", "link", cwd=build))
-    entry = next(item for item in entries if Path(item["output"]).name == "sdk_probe")
+def link_tokens(entry, build):
     tokens = []
     for arg in shlex.split(entry["command"]):
         if arg.startswith("@"):
             tokens.extend(shlex.split((build / arg[1:]).read_text()))
         else:
             tokens.append(arg)
+    return tokens
+
+
+def consumer_compile_settings(target, sdk, source, build):
+    includes = []
+    for directory in target["include_dirs"]:
+        if not directory.startswith("//"):
+            raise ValueError(f"Unexpected non-source include directory: {directory}")
+        path = source / directory[2:]
+        if path.is_relative_to(build / "gen"):
+            rel = Path("include/generated") / path.relative_to(build / "gen")
+        else:
+            rel = Path("include/source") / path.relative_to(source)
+        if (sdk / rel).is_dir():
+            includes.append(rel.as_posix())
+    for name in ("libc++", "libc++abi"):
+        includes.append(f"include/source/third_party/{name}/src/include")
+    abi_flags = {"-nostdinc++", "-fno-exceptions", "-fno-rtti", "-pthread",
+                 "-fexperimental-relative-c++-abi-vtables", "-fsized-deallocation",
+                 "-fno-sized-deallocation", "-fvisibility-inlines-hidden"}
+    flags = [flag for flag in target["cflags"] + target["cflags_cc"]
+             if flag in abi_flags or flag.startswith("-std=")]
+    return list(dict.fromkeys(includes)), target["defines"], flags
+
+
+def package_library(target, sdk, linkage, build):
+    # Use the actual executable link inputs, including Rust archives and source_sets.
+    entries = json.loads(output("ninja", "-t", "compdb", "link", cwd=build))
+    entry = next(item for item in entries if Path(item["output"]).name == "sdk_probe")
+    tokens = link_tokens(entry, build)
     lib = sdk / "lib"
     lib.mkdir(parents=True)
     prefix = '${_chromium_base_root}'
@@ -232,26 +264,9 @@ def package_library(target, sdk, linkage, build):
         merge_library(inputs, lib, support)
         link_libraries.append(f'"{prefix}/lib/{support}"')
 
-    includes = []
-    for directory in target["include_dirs"]:
-        if not directory.startswith("//"):
-            raise ValueError(f"Unexpected non-source include directory: {directory}")
-        path = SOURCE / directory[2:]
-        if path.is_relative_to(build / "gen"):
-            rel = "generated/" + path.relative_to(build / "gen").as_posix()
-        else:
-            rel = "source/" + path.relative_to(SOURCE).as_posix()
-        dest = sdk / "include" / rel
-        if dest.is_dir():
-            includes.append(f'"{prefix}/include/{rel}"')
-    for name in ("libc++", "libc++abi"):
-        includes.append(f'"{prefix}/include/source/third_party/{name}/src/include"')
-    defines = " ".join(cmake_quote(d) for d in target["defines"])
-    abi_flags = {"-nostdinc++", "-fno-exceptions", "-fno-rtti", "-pthread",
-                 "-fexperimental-relative-c++-abi-vtables", "-fsized-deallocation",
-                 "-fno-sized-deallocation", "-fvisibility-inlines-hidden"}
-    flags = [flag for flag in target["cflags"] + target["cflags_cc"]
-             if flag in abi_flags or flag.startswith("-std=")]
+    include_paths, defines, flags = consumer_compile_settings(target, sdk, SOURCE, build)
+    includes = [f'"{prefix}/{path}"' for path in include_paths]
+    defines = " ".join(cmake_quote(d) for d in defines)
     # Chromium archives can contain LLVM bitcode. Use the linker shipped
     # with the same Clang that compiled the SDK.
     link_options = "-nostdlib++ -fuse-ld=lld"

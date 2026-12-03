@@ -1,0 +1,12 @@
+group("default") {
+  deps = [
+    "//base",
+    "//net",
+    "//sdk_probe:base_consumer",
+    "//sdk_probe:net_consumer",
+  ]
+  if (is_linux) {
+    # Expose the generated headers to the SDK build without deploying them as runtime data.
+    deps += [ "//third_party/perfetto/src/trace_processor/tables:tables_python" ]
+  }
+}
