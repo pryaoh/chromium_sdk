@@ -1,4 +1,4 @@
-name: Chromium Base SDK release
+name: Chromium SDK release
 
 on:
   workflow_dispatch:
@@ -15,25 +15,27 @@ permissions:
 
 jobs:
   sdk:
-    name: SDK / ${{ matrix.platform }} / ${{ matrix.linkage }}
+    name: ${{ matrix.component }} SDK / ${{ matrix.platform }} / ${{ matrix.linkage }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {platform: windows-x64, linkage: static, runner: windows-2025}
-          - {platform: windows-x64, linkage: shared, runner: windows-2025}
-          - {platform: linux-x64, linkage: static, runner: ubuntu-24.04}
-          - {platform: linux-x64, linkage: shared, runner: ubuntu-24.04}
-          - {platform: macos-arm64, linkage: static, runner: macos-26}
-          - {platform: macos-arm64, linkage: shared, runner: macos-26}
+          - {component: base, platform: windows-x64, linkage: static, runner: windows-2025}
+          - {component: base, platform: windows-x64, linkage: shared, runner: windows-2025}
+          - {component: base, platform: linux-x64, linkage: static, runner: ubuntu-24.04}
+          - {component: base, platform: linux-x64, linkage: shared, runner: ubuntu-24.04}
+          - {component: base, platform: macos-arm64, linkage: static, runner: macos-26}
+          - {component: base, platform: macos-arm64, linkage: shared, runner: macos-26}
+          - {component: net, platform: windows-x64, linkage: shared, runner: windows-2025}
+          - {component: net, platform: linux-x64, linkage: shared, runner: ubuntu-24.04, extension: tar.gz}
     runs-on: ${{ matrix.runner }}
     outputs:
       release_tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -51,20 +53,33 @@ jobs:
           $p = Start-Process $installer -ArgumentList '/quiet /norestart /features OptionId.DesktopCPPx64 OptionId.WindowsDesktopDebuggers OptionId.UWPCPP' -Wait -PassThru
           if ($p.ExitCode -notin 0,3010) { throw "Windows SDK setup failed ($($p.ExitCode))" }
 
-      - name: Build and export Windows SDK
+      - name: Install pinned Windows build tools
         if: runner.os == 'Windows'
+        run: python base/scripts/sync_tools.py gn ninja rust-toolchain chromium-llvm
+
+      - name: Build and export Windows base SDK
+        if: runner.os == 'Windows' && matrix.component == 'base'
         shell: bash
         env:
           LINKAGE: ${{ matrix.linkage }}
         run: |
           set -euo pipefail
-          python scripts/sync_source.py
-          python scripts/sync_tools.py gn ninja rust-toolchain chromium-llvm
+          python base/scripts/sync_source.py
           output=vendor/chromium/out/s
           if [[ "$LINKAGE" == shared ]]; then output=vendor/chromium/out/sh; fi
-          python scripts/chromium_base.py configure --toolchain chromium --linkage "$LINKAGE" --output-dir "$output"
-          python scripts/chromium_base.py build --toolchain chromium --linkage "$LINKAGE" --output-dir "$output"
-          python scripts/export_sdk.py --toolchain chromium --linkage "$LINKAGE" --build-dir "$output" --destination "out/$LINKAGE-sdk"
+          python base/scripts/chromium_base.py configure --toolchain chromium --linkage "$LINKAGE" --output-dir "$output"
+          python base/scripts/chromium_base.py build --toolchain chromium --linkage "$LINKAGE" --output-dir "$output"
+          python base/scripts/export_sdk.py --toolchain chromium --linkage "$LINKAGE" --build-dir "$output" --destination "out/$LINKAGE-sdk"
+
+      - name: Build and export Windows net SDK
+        if: runner.os == 'Windows' && matrix.component == 'net'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python net/sync_source.py --destination vendor/chromium
+          python net/build.py configure --source vendor/chromium
+          python net/build.py build --source vendor/chromium --jobs 4
+          python net/export_sdk.py --source vendor/chromium --destination out/net-sdk
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -72,9 +87,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential ninja-build pkg-config libcap-dev
 
-      - name: Build and export Unix SDK
-        if: runner.os != 'Windows'
-        run: python scripts/build_posix_sdk.py --linkage ${{ matrix.linkage }}
+      - name: Install Linux net dependencies
+        if: runner.os == 'Linux' && matrix.component == 'net'
+        run: sudo apt-get install -y libnss3-dev libkrb5-dev libdbus-1-dev
+
+      - name: Build and export Unix base SDK
+        if: runner.os != 'Windows' && matrix.component == 'base'
+        run: python base/scripts/build_posix_sdk.py --linkage ${{ matrix.linkage }}
+
+      - name: Build and export Linux net SDK
+        if: runner.os == 'Linux' && matrix.component == 'net'
+        run: python net/build_linux.py --work-dir out/native --destination out/net-sdk
 
       - name: Read release tag from the built Chromium source
         id: version
@@ -96,12 +119,12 @@ jobs:
               print(f"tag={tag}", file=output)
 
       - name: Archive SDK and test relocated CMake consumer
-        run: python scripts/package_sdk.py ${{ matrix.platform }} --linkage ${{ matrix.linkage }}
+        run: python base/scripts/package_sdk.py ${{ matrix.platform }} --component ${{ matrix.component }} --linkage ${{ matrix.linkage }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: chromium-base-${{ matrix.linkage }}-${{ matrix.platform }}
-          path: out/release/chromium-base-${{ matrix.platform }}-${{ matrix.linkage }}.zip
+          name: chromium-${{ matrix.component }}-${{ matrix.linkage }}-${{ matrix.platform }}
+          path: out/release/chromium-${{ matrix.component }}-${{ matrix.platform }}-${{ matrix.linkage }}.${{ matrix.extension || 'zip' }}
           if-no-files-found: error
           compression-level: 0
 
@@ -112,12 +135,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
-          pattern: chromium-base-*
+          pattern: chromium-*
           path: assets
           merge-multiple: true
       - name: Publish verified SDKs
@@ -128,6 +151,7 @@ jobs:
         run: |
           set -euo pipefail
           files=(chromium-base-{windows-x64,linux-x64,macos-arm64}-{static,shared}.zip)
+          files+=(chromium-net-windows-x64-shared.zip chromium-net-linux-x64-shared.tar.gz)
           sha256sum "${files[@]}" > SHA256SUMS
           tag_ref="refs/tags/$RELEASE_TAG"
           if git show-ref --verify --quiet "$tag_ref"; then
@@ -139,4 +163,4 @@ jobs:
             git push origin "HEAD:$tag_ref"
           fi
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
-            --title "Chromium Base SDK $RELEASE_TAG" --generate-notes "${files[@]}" SHA256SUMS
+            --title "Chromium SDK $RELEASE_TAG" --generate-notes "${files[@]}" SHA256SUMS
